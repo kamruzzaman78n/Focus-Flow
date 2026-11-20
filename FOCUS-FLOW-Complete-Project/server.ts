@@ -1,0 +1,1496 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import initSqlJs from 'sql.js';
+import type { Database } from 'sql.js';
+import { GoogleGenAI } from '@google/genai';
+
+const PORT = Number(process.env.PORT || 3000);
+const DB_PATH = path.resolve(process.cwd(), 'focusflow.db');
+
+let db: Database;
+
+function persistDatabase(): void {
+  const binaryArray = db.export();
+  fs.writeFileSync(DB_PATH, Buffer.from(binaryArray));
+}
+
+function runInTransaction<T>(work: () => T): T {
+  db.run('BEGIN TRANSACTION;');
+  try {
+    const result = work();
+    db.run('COMMIT;');
+    persistDatabase();
+    return result;
+  } catch (err) {
+    db.run('ROLLBACK;');
+    throw err;
+  }
+}
+
+function queryAll<T = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = []
+): T[] {
+  const stmt = db.prepare(sql);
+  try {
+    if (params.length > 0) {
+      stmt.bind(params);
+    }
+    const rows: T[] = [];
+    while (stmt.step()) {
+      rows.push(stmt.getAsObject() as T);
+    }
+    return rows;
+  } finally {
+    stmt.free();
+  }
+}
+
+function queryOne<T = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = []
+): T | null {
+  const rows = queryAll<T>(sql, params);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+function execPrepared(sql: string, params: unknown[] = []): void {
+  const stmt = db.prepare(sql);
+  try {
+    stmt.run(params);
+  } finally {
+    stmt.free();
+  }
+}
+
+function isoDateOffset(daysOffset: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + daysOffset);
+  return d.toISOString().slice(0, 10);
+}
+
+function computeProductivityScore(
+  focusMinutes: number,
+  completedTasks: number,
+  pomodoroCount: number,
+  interruptedSessions: number
+): number {
+  const focusComponent = Math.min(55, Math.round((focusMinutes / 150) * 55));
+  const taskComponent = Math.min(30, completedTasks * 10);
+  const pomoComponent = Math.min(15, pomodoroCount * 3);
+  const penalty = interruptedSessions * 5;
+  return Math.max(0, Math.min(100, focusComponent + taskComponent + pomoComponent - penalty));
+}
+
+function computeStudyStreak(): number {
+  const stats = queryAll<{ date: string; focus_minutes: number }>(
+    'SELECT date, focus_minutes FROM DailyStatistics WHERE focus_minutes > 0 ORDER BY date DESC'
+  );
+  if (stats.length === 0) return 0;
+
+  const activeSet = new Set(stats.map((s) => s.date));
+  const today = isoDateOffset(0);
+  const yesterday = isoDateOffset(-1);
+
+  let cursorOffset = activeSet.has(today) ? 0 : activeSet.has(yesterday) ? -1 : null;
+  if (cursorOffset === null) return 0;
+
+  let streak = 0;
+  while (activeSet.has(isoDateOffset(cursorOffset))) {
+    streak += 1;
+    cursorOffset -= 1;
+  }
+  return streak;
+}
+
+function evaluateAchievements(): void {
+  const completedFocusSessionsRow = queryOne<{ cnt: number }>(
+    "SELECT COUNT(*) as cnt FROM Sessions WHERE status = 'completed' AND session_type IN ('focus', 'deep_focus')"
+  );
+  const totalFocusMinutesRow = queryOne<{ mins: number }>(
+    "SELECT COALESCE(SUM(actual_minutes), 0) as mins FROM Sessions WHERE status = 'completed' AND session_type IN ('focus', 'deep_focus')"
+  );
+  const completedTasksRow = queryOne<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM Tasks WHERE completed = 1'
+  );
+
+  const sessionCount = Number(completedFocusSessionsRow?.cnt ?? 0);
+  const focusHours = Number(totalFocusMinutesRow?.mins ?? 0) / 60;
+  const completedTasks = Number(completedTasksRow?.cnt ?? 0);
+  const streak = computeStudyStreak();
+  const nowIso = new Date().toISOString();
+
+  const achievements = queryAll<{
+    id: number;
+    threshold_type: string;
+    threshold_value: number;
+    unlocked: number;
+  }>('SELECT id, threshold_type, threshold_value, unlocked FROM Achievements');
+
+  for (const ach of achievements) {
+    if (ach.unlocked === 1) continue;
+    let qualifies = false;
+    if (ach.threshold_type === 'sessions' && sessionCount >= ach.threshold_value) {
+      qualifies = true;
+    } else if (ach.threshold_type === 'tasks' && completedTasks >= ach.threshold_value) {
+      qualifies = true;
+    } else if (ach.threshold_type === 'streak' && streak >= ach.threshold_value) {
+      qualifies = true;
+    } else if (ach.threshold_type === 'focus_hours' && focusHours >= ach.threshold_value) {
+      qualifies = true;
+    }
+    if (qualifies) {
+      execPrepared(
+        'UPDATE Achievements SET unlocked = 1, unlocked_at = ? WHERE id = ?',
+        [nowIso, ach.id]
+      );
+    }
+  }
+}
+
+async function initializeDatabase(): Promise<void> {
+  const SQL = await initSqlJs({
+    locateFile: (file: string) => path.resolve(process.cwd(), 'node_modules/sql.js/dist', file),
+  });
+
+  if (fs.existsSync(DB_PATH)) {
+    const fileBuffer = fs.readFileSync(DB_PATH);
+    db = new SQL.Database(fileBuffer);
+  } else {
+    db = new SQL.Database();
+  }
+
+  db.run('PRAGMA foreign_keys = ON;');
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS Users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      university TEXT NOT NULL,
+      program TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS Tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      priority TEXT NOT NULL CHECK(priority IN ('Low', 'Medium', 'High')),
+      category TEXT NOT NULL,
+      deadline TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT,
+      linked_sessions INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES Users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS Sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL DEFAULT 1,
+      task_id INTEGER,
+      session_type TEXT NOT NULL,
+      planned_minutes INTEGER NOT NULL,
+      actual_minutes INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('completed', 'interrupted')),
+      started_at TEXT NOT NULL,
+      ended_at TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY(user_id) REFERENCES Users(id) ON DELETE CASCADE,
+      FOREIGN KEY(task_id) REFERENCES Tasks(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS Settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS Habits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL,
+      target_days_per_week INTEGER NOT NULL DEFAULT 5,
+      streak INTEGER NOT NULL DEFAULT 0,
+      completed_dates_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES Users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS Goals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL,
+      period TEXT NOT NULL CHECK(period IN ('Daily', 'Weekly', 'Monthly')),
+      target_hours REAL NOT NULL,
+      logged_hours REAL NOT NULL DEFAULT 0,
+      deadline TEXT NOT NULL,
+      completed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES Users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS Notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL DEFAULT 1,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      entry_type TEXT NOT NULL CHECK(entry_type IN ('note', 'journal')),
+      mood TEXT NOT NULL DEFAULT 'Focused',
+      tags TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(user_id) REFERENCES Users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS Achievements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      threshold_type TEXT NOT NULL,
+      threshold_value REAL NOT NULL,
+      unlocked INTEGER NOT NULL DEFAULT 0,
+      unlocked_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS BlockedWebsites (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      domain TEXT UNIQUE NOT NULL,
+      category TEXT NOT NULL,
+      profiles_json TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS DailyStatistics (
+      date TEXT PRIMARY KEY,
+      focus_minutes INTEGER NOT NULL DEFAULT 0,
+      completed_tasks INTEGER NOT NULL DEFAULT 0,
+      pomodoro_count INTEGER NOT NULL DEFAULT 0,
+      interrupted_sessions INTEGER NOT NULL DEFAULT 0,
+      productivity_score INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+
+  const existingUser = queryOne<{ id: number }>('SELECT id FROM Users LIMIT 1');
+  if (!existingUser) {
+    seedInitialData();
+  } else {
+    runInTransaction(() => {
+      evaluateAchievements();
+    });
+  }
+}
+
+function seedInitialData(): void {
+  const nowIso = new Date().toISOString();
+  const today = isoDateOffset(0);
+
+  runInTransaction(() => {
+    execPrepared(
+      'INSERT INTO Users (name, email, university, program, created_at) VALUES (?, ?, ?, ?, ?)',
+      [
+        'Anika Rahman',
+        'anika.rahman@cse.university.edu',
+        'Department of Computer Science & Engineering',
+        'BSc in Software Development (Final Year)',
+        nowIso,
+      ]
+    );
+
+    const defaultSettings: Record<string, string> = {
+      theme: 'dark',
+      focusMinutes: '25',
+      shortBreakMinutes: '5',
+      longBreakMinutes: '15',
+      sessionsBeforeLongBreak: '4',
+      autoTransition: 'true',
+      notificationsEnabled: 'true',
+      breakReminders: 'true',
+      deadlineReminders: 'true',
+      autoPauseMusic: 'true',
+      defaultVolume: '65',
+      activeBlockerProfile: 'Study Mode',
+      blockerActive: 'false',
+      language: 'en',
+    };
+
+    for (const [k, v] of Object.entries(defaultSettings)) {
+      execPrepared('INSERT INTO Settings (key, value, updated_at) VALUES (?, ?, ?)', [
+        k,
+        v,
+        nowIso,
+      ]);
+    }
+
+    const seedTasks = [
+      [
+        1,
+        'Implement SQLite DAO & PreparedStatement Layer',
+        'Complete JDBC connection manager and transaction wrapper for Focus Flow Phase 5.',
+        'High',
+        'Software Engineering',
+        isoDateOffset(1),
+        0,
+        null,
+        3,
+        nowIso,
+      ],
+      [
+        1,
+        'Revise Graph Shortest-Path & Dijkstra Complexity Proof',
+        'Work through priority-queue relaxation invariants and practice past exam problems.',
+        'High',
+        'Algorithms',
+        isoDateOffset(2),
+        0,
+        null,
+        2,
+        nowIso,
+      ],
+      [
+        1,
+        'Draft BSc Thesis Chapter 4: System Architecture & ER Diagram',
+        'Document MVC package separation, SQLite 10-table schema, and sequence flows.',
+        'Medium',
+        'BSc Thesis',
+        isoDateOffset(4),
+        0,
+        null,
+        1,
+        nowIso,
+      ],
+      [
+        1,
+        'Configure JavaFX 21 Maven pom.xml & Module Path',
+        'Verify JDK 21, Maven 3.9, and open first styled desktop stage in VS Code.',
+        'High',
+        'Software Engineering',
+        isoDateOffset(-1),
+        1,
+        nowIso,
+        2,
+        nowIso,
+      ],
+      [
+        1,
+        'Complete Database Normalization Problem Set 3',
+        'Verify BCNF and 3NF decompositions with dependency preservation proofs.',
+        'Medium',
+        'Database Systems',
+        today,
+        1,
+        nowIso,
+        2,
+        nowIso,
+      ],
+      [
+        1,
+        'Review Operating Systems Thread Synchronization Notes',
+        'Summarize mutexes, semaphores, and ScheduledExecutorService timer accuracy.',
+        'Low',
+        'Operating Systems',
+        isoDateOffset(5),
+        0,
+        null,
+        0,
+        nowIso,
+      ],
+    ];
+
+    for (const t of seedTasks) {
+      execPrepared(
+        `INSERT INTO Tasks (user_id, title, description, priority, category, deadline, completed, completed_at, linked_sessions, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        t
+      );
+    }
+
+    const weekPlan = [
+      { offset: -6, mins: 75, tasks: 2, pomos: 3, interrupted: 0 },
+      { offset: -5, mins: 100, tasks: 3, pomos: 4, interrupted: 1 },
+      { offset: -4, mins: 50, tasks: 1, pomos: 2, interrupted: 0 },
+      { offset: -3, mins: 125, tasks: 3, pomos: 5, interrupted: 0 },
+      { offset: -2, mins: 100, tasks: 2, pomos: 4, interrupted: 0 },
+      { offset: -1, mins: 125, tasks: 3, pomos: 5, interrupted: 0 },
+      { offset: 0, mins: 75, tasks: 2, pomos: 3, interrupted: 0 },
+    ];
+
+    for (const day of weekPlan) {
+      const dateStr = isoDateOffset(day.offset);
+      const score = computeProductivityScore(day.mins, day.tasks, day.pomos, day.interrupted);
+      execPrepared(
+        `INSERT INTO DailyStatistics (date, focus_minutes, completed_tasks, pomodoro_count, interrupted_sessions, productivity_score)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [dateStr, day.mins, day.tasks, day.pomos, day.interrupted, score]
+      );
+
+      for (let i = 0; i < day.pomos; i++) {
+        const start = new Date(`${dateStr}T09:${String((i * 30) % 60).padStart(2, '0')}:00.000Z`);
+        const end = new Date(start.getTime() + 25 * 60 * 1000);
+        execPrepared(
+          `INSERT INTO Sessions (user_id, task_id, session_type, planned_minutes, actual_minutes, status, started_at, ended_at, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            1,
+            (i % 3) + 1,
+            'focus',
+            25,
+            25,
+            'completed',
+            start.toISOString(),
+            end.toISOString(),
+            'Focused Pomodoro block',
+          ]
+        );
+      }
+    }
+
+    const recentDates = [
+      isoDateOffset(-4),
+      isoDateOffset(-3),
+      isoDateOffset(-2),
+      isoDateOffset(-1),
+      today,
+    ];
+    const seedHabits = [
+      [
+        1,
+        '2 Hours Deep Algorithm & Coding Practice',
+        'Academic',
+        6,
+        5,
+        JSON.stringify(recentDates),
+        nowIso,
+      ],
+      [
+        1,
+        'Phone-Free First 45 Minutes After Waking',
+        'Digital Wellness',
+        7,
+        4,
+        JSON.stringify(recentDates.slice(1)),
+        nowIso,
+      ],
+      [
+        1,
+        '20-20-20 Eye Rest & Hydration During Study',
+        'Health',
+        7,
+        5,
+        JSON.stringify(recentDates),
+        nowIso,
+      ],
+      [
+        1,
+        'Evening Study Journal & Tomorrow Top-3 Plan',
+        'Reflection',
+        5,
+        3,
+        JSON.stringify(recentDates.slice(2)),
+        nowIso,
+      ],
+    ];
+
+    for (const h of seedHabits) {
+      execPrepared(
+        `INSERT INTO Habits (user_id, title, category, target_days_per_week, streak, completed_dates_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        h
+      );
+    }
+
+    const seedGoals = [
+      [1, 'Complete 2.5 Hours of Distraction-Free Study Today', 'Daily', 2.5, 1.25, today, 0, nowIso],
+      [
+        1,
+        'Log 16 Focus Hours on BSc Capstone & Core CS Courses',
+        'Weekly',
+        16,
+        10.8,
+        isoDateOffset(4),
+        0,
+        nowIso,
+      ],
+      [
+        1,
+        'Reach 60 Monthly Deep-Work Hours Before Final Exams',
+        'Monthly',
+        60,
+        38.5,
+        isoDateOffset(18),
+        0,
+        nowIso,
+      ],
+    ];
+
+    for (const g of seedGoals) {
+      execPrepared(
+        `INSERT INTO Goals (user_id, title, period, target_hours, logged_hours, deadline, completed, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        g
+      );
+    }
+
+    const seedNotes = [
+      [
+        1,
+        'Timestamp-Based Pomodoro Accuracy Architecture',
+        'Avoid subtracting 1 second inside a timer callback because thread scheduling jitter accumulates drift over 25 minutes.\n\nInstead:\n1. Store targetEpochMillis = System.currentTimeMillis() + durationMillis.\n2. Every 200ms on ScheduledExecutorService, compute remainingMillis = Math.max(0, targetEpochMillis - System.currentTimeMillis()).\n3. Marshal UI updates onto the JavaFX Application Thread via Platform.runLater().',
+        'note',
+        'Focused',
+        'JavaFX, Concurrency, Architecture',
+        nowIso,
+        nowIso,
+      ],
+      [
+        1,
+        'Daily Study Reflection — Morning Capstone Sprint',
+        'Completed three uninterrupted 25-minute Pomodoro blocks with Gentle Rain enabled in the Music Studio. Blocking YouTube and Instagram during Study Mode prevented habitual tab-switching while debugging SQLite foreign-key constraints.',
+        'journal',
+        'Calm',
+        'Reflection, Deep Work',
+        nowIso,
+        nowIso,
+      ],
+    ];
+
+    for (const n of seedNotes) {
+      execPrepared(
+        `INSERT INTO Notes (user_id, title, content, entry_type, mood, tags, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        n
+      );
+    }
+
+    const seedAchievements = [
+      [
+        'FIRST_FOCUS',
+        'First Focus Session',
+        'Complete your very first uninterrupted Pomodoro or Deep Focus session.',
+        'sessions',
+        1,
+      ],
+      [
+        'FIVE_SESSIONS',
+        'Five Focus Sessions',
+        'Complete 5 verified focus sessions stored in SQLite.',
+        'sessions',
+        5,
+      ],
+      [
+        'TEN_TASKS',
+        'Ten Completed Tasks',
+        'Finish 10 academic or project tasks in the Task Manager.',
+        'tasks',
+        10,
+      ],
+      [
+        'STREAK_3',
+        'Three-Day Study Streak',
+        'Maintain active daily focus sessions across 3 consecutive days.',
+        'streak',
+        3,
+      ],
+      [
+        'STREAK_7',
+        'Seven-Day Study Streak',
+        'Maintain active daily focus sessions across 7 consecutive days.',
+        'streak',
+        7,
+      ],
+      [
+        'TEN_HOURS',
+        'Ten Hours of Focus',
+        'Accumulate at least 10 total hours of completed focus time.',
+        'focus_hours',
+        10,
+      ],
+    ];
+
+    for (const a of seedAchievements) {
+      execPrepared(
+        `INSERT INTO Achievements (code, title, description, threshold_type, threshold_value, unlocked, unlocked_at)
+         VALUES (?, ?, ?, ?, ?, 0, NULL)`,
+        a
+      );
+    }
+
+    const seedBlocked = [
+      ['facebook.com', 'Social Media', JSON.stringify(['Study Mode', 'Exam Mode', 'Work Mode']), 1, nowIso],
+      ['youtube.com', 'Video Streaming', JSON.stringify(['Exam Mode', 'Custom Mode']), 1, nowIso],
+      ['instagram.com', 'Social Media', JSON.stringify(['Study Mode', 'Exam Mode', 'Work Mode']), 1, nowIso],
+      ['tiktok.com', 'Short-Form Video', JSON.stringify(['Study Mode', 'Exam Mode', 'Work Mode']), 1, nowIso],
+      ['reddit.com', 'Forums', JSON.stringify(['Exam Mode']), 1, nowIso],
+    ];
+
+    for (const b of seedBlocked) {
+      execPrepared(
+        `INSERT INTO BlockedWebsites (domain, category, profiles_json, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        b
+      );
+    }
+
+    evaluateAchievements();
+  });
+}
+
+function getWorkspaceSnapshot() {
+  const userRow = queryOne<Record<string, unknown>>('SELECT * FROM Users LIMIT 1');
+  const settingsRows = queryAll<{ key: string; value: string }>('SELECT key, value FROM Settings');
+  const settingsMap: Record<string, string> = {};
+  for (const row of settingsRows) {
+    settingsMap[row.key] = row.value;
+  }
+
+  const tasks = queryAll<Record<string, unknown>>(
+    'SELECT * FROM Tasks ORDER BY completed ASC, deadline ASC, id DESC'
+  ).map((r) => ({
+    id: Number(r.id),
+    title: String(r.title),
+    description: String(r.description || ''),
+    priority: String(r.priority),
+    category: String(r.category),
+    deadline: String(r.deadline),
+    completed: Number(r.completed) === 1,
+    completedAt: r.completed_at ? String(r.completed_at) : null,
+    linkedSessions: Number(r.linked_sessions || 0),
+    createdAt: String(r.created_at),
+  }));
+
+  const sessions = queryAll<Record<string, unknown>>(
+    'SELECT * FROM Sessions ORDER BY ended_at DESC LIMIT 50'
+  ).map((r) => ({
+    id: Number(r.id),
+    taskId: r.task_id !== null && r.task_id !== undefined ? Number(r.task_id) : null,
+    sessionType: String(r.session_type),
+    plannedMinutes: Number(r.planned_minutes),
+    actualMinutes: Number(r.actual_minutes),
+    status: String(r.status),
+    startedAt: String(r.started_at),
+    endedAt: String(r.ended_at),
+    notes: String(r.notes || ''),
+  }));
+
+  const habits = queryAll<Record<string, unknown>>('SELECT * FROM Habits ORDER BY id ASC').map(
+    (r) => ({
+      id: Number(r.id),
+      title: String(r.title),
+      category: String(r.category),
+      targetDaysPerWeek: Number(r.target_days_per_week),
+      streak: Number(r.streak),
+      completedDates: JSON.parse(String(r.completed_dates_json || '[]')),
+      createdAt: String(r.created_at),
+    })
+  );
+
+  const goals = queryAll<Record<string, unknown>>('SELECT * FROM Goals ORDER BY id ASC').map((r) => ({
+    id: Number(r.id),
+    title: String(r.title),
+    period: String(r.period),
+    targetHours: Number(r.target_hours),
+    loggedHours: Number(r.logged_hours),
+    deadline: String(r.deadline),
+    completed: Number(r.completed) === 1,
+    createdAt: String(r.created_at),
+  }));
+
+  const notes = queryAll<Record<string, unknown>>(
+    'SELECT * FROM Notes ORDER BY updated_at DESC'
+  ).map((r) => ({
+    id: Number(r.id),
+    title: String(r.title),
+    content: String(r.content),
+    entryType: String(r.entry_type),
+    mood: String(r.mood),
+    tags: String(r.tags),
+    updatedAt: String(r.updated_at),
+    createdAt: String(r.created_at),
+  }));
+
+  const achievements = queryAll<Record<string, unknown>>(
+    'SELECT * FROM Achievements ORDER BY id ASC'
+  ).map((r) => ({
+    id: Number(r.id),
+    code: String(r.code),
+    title: String(r.title),
+    description: String(r.description),
+    thresholdType: String(r.threshold_type),
+    thresholdValue: Number(r.threshold_value),
+    unlocked: Number(r.unlocked) === 1,
+    unlockedAt: r.unlocked_at ? String(r.unlocked_at) : null,
+  }));
+
+  const blockedWebsites = queryAll<Record<string, unknown>>(
+    'SELECT * FROM BlockedWebsites ORDER BY domain ASC'
+  ).map((r) => ({
+    id: Number(r.id),
+    domain: String(r.domain),
+    category: String(r.category),
+    profiles: JSON.parse(String(r.profiles_json || '[]')),
+    enabled: Number(r.enabled) === 1,
+    createdAt: String(r.created_at),
+  }));
+
+  const dailyStatistics = queryAll<Record<string, unknown>>(
+    'SELECT * FROM DailyStatistics ORDER BY date ASC LIMIT 30'
+  ).map((r) => ({
+    date: String(r.date),
+    focusMinutes: Number(r.focus_minutes),
+    completedTasks: Number(r.completed_tasks),
+    pomodoroCount: Number(r.pomodoro_count),
+    interruptedSessions: Number(r.interrupted_sessions),
+    productivityScore: Number(r.productivity_score),
+  }));
+
+  return {
+    user: {
+      id: Number(userRow?.id ?? 1),
+      name: String(userRow?.name ?? 'Student'),
+      email: String(userRow?.email ?? ''),
+      university: String(userRow?.university ?? ''),
+      program: String(userRow?.program ?? ''),
+      createdAt: String(userRow?.created_at ?? new Date().toISOString()),
+    },
+    settings: {
+      theme: (settingsMap.theme === 'light' ? 'light' : 'dark') as 'dark' | 'light',
+      focusMinutes: Number(settingsMap.focusMinutes || 25),
+      shortBreakMinutes: Number(settingsMap.shortBreakMinutes || 5),
+      longBreakMinutes: Number(settingsMap.longBreakMinutes || 15),
+      sessionsBeforeLongBreak: Number(settingsMap.sessionsBeforeLongBreak || 4),
+      autoTransition: settingsMap.autoTransition !== 'false',
+      notificationsEnabled: settingsMap.notificationsEnabled !== 'false',
+      breakReminders: settingsMap.breakReminders !== 'false',
+      deadlineReminders: settingsMap.deadlineReminders !== 'false',
+      autoPauseMusic: settingsMap.autoPauseMusic !== 'false',
+      defaultVolume: Number(settingsMap.defaultVolume || 65),
+      activeBlockerProfile: settingsMap.activeBlockerProfile || 'Study Mode',
+      blockerActive: settingsMap.blockerActive === 'true',
+      language: (settingsMap.language === 'bn' ? 'bn' : 'en') as 'en' | 'bn',
+    },
+    tasks,
+    sessions,
+    habits,
+    goals,
+    notes,
+    achievements,
+    blockedWebsites,
+    dailyStatistics,
+  };
+}
+
+function buildOfflineStudyFallback(
+  mode: string,
+  language: 'en' | 'bn',
+  prompt: string,
+  snapshot: ReturnType<typeof getWorkspaceSnapshot>
+): string {
+  const pendingHigh = snapshot.tasks.filter((t) => !t.completed && t.priority === 'High');
+  const todayStr = isoDateOffset(0);
+  const todayStat = snapshot.dailyStatistics.find((s) => s.date === todayStr);
+  const focusMins = todayStat?.focusMinutes ?? 0;
+
+  if (language === 'bn') {
+    return [
+      `অফলাইন স্টাডি গাইড (${mode.toUpperCase()}):`,
+      '',
+      `আপনার প্রশ্ন/বিষয়: "${prompt}"`,
+      '',
+      '১. অগ্রাধিকার ভিত্তিক পরামর্শ:',
+      pendingHigh.length > 0
+        ? `• আপনার ${pendingHigh.length}টি উচ্চ-অগ্রাধিকার (High Priority) কাজ বাকি আছে — প্রথমে "${pendingHigh[0].title}" দিয়ে ২৫ মিনিটের একটি Pomodoro সেশন শুরু করুন।`
+        : '• আপনার কোনো জরুরি কাজ বাকি নেই। পরবর্তী অধ্যয়নের বিষয়ের জন্য ২৫ মিনিটের ফোকাস ব্লক নির্ধারণ করুন।',
+      `• আজকের সম্পন্ন ফোকাস সময়: ${focusMins} মিনিট। প্রতি ৪টি সেশনের পর ১৫ মিনিটের দীর্ঘ বিরতি নিন।`,
+      '',
+      '২. কার্যকর অধ্যয়ন কৌশল (Active Recall & Spaced Repetition):',
+      '• বিষয়টি নিজের ভাষায় খাতায় বা Notes মডিউলে সংক্ষেপে লিখুন।',
+      '• কঠিন অংশগুলো ছোট ছোট ২৫ মিনিটের অংশে ভাগ করুন এবং Deep Focus Mode চালু রাখুন।',
+      '• ১, ৩ এবং ৭ দিনের ব্যবধানে পুনরায় রিভিশন দিন।',
+    ].join('\n');
+  }
+
+  return [
+    `Structured Study Guidance (${mode}):`,
+    '',
+    `Topic / Request: "${prompt}"`,
+    '',
+    '1. Immediate Priority Action:',
+    pendingHigh.length > 0
+      ? `- You currently have ${pendingHigh.length} high-priority task(s) pending. Start a 25-minute Pomodoro block on "${pendingHigh[0].title}" (due ${pendingHigh[0].deadline}).`
+      : '- All high-priority tasks are clear. Dedicate your next 25-minute Pomodoro session to conceptual practice and active recall.',
+    `- Today's logged focus time: ${focusMins} minutes. Remember to take a 5-minute eye-rest break after each block and a 15-minute recovery break after 4 sessions.`,
+    '',
+    '2. Recommended Study & Revision Method:',
+    '- Break complex concepts into three steps: Core Definition -> Worked Example -> Edge-Case Verification.',
+    '- Summarize what you learned in the Notes & Journal module without looking at reference material (Feynman Technique).',
+    '- Schedule spaced revision checkpoints at +24 hours, +3 days, and +7 days on the Study Calendar.',
+  ].join('\n');
+}
+
+async function startServer(): Promise<void> {
+  await initializeDatabase();
+
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/bootstrap', (_req: Request, res: Response) => {
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/tasks', (req: Request, res: Response) => {
+    const { title, description = '', priority = 'Medium', category = 'General', deadline } = req.body;
+    if (!title || String(title).trim().length === 0) {
+      res.status(400).json({ error: 'Task title is required.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const due = deadline || isoDateOffset(1);
+    runInTransaction(() => {
+      execPrepared(
+        `INSERT INTO Tasks (user_id, title, description, priority, category, deadline, completed, completed_at, linked_sessions, created_at)
+         VALUES (1, ?, ?, ?, ?, ?, 0, NULL, 0, ?)`,
+        [String(title).trim(), String(description).trim(), priority, String(category).trim(), due, nowIso]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.put('/api/tasks/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = queryOne<Record<string, unknown>>('SELECT * FROM Tasks WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+    const title = req.body.title !== undefined ? String(req.body.title).trim() : String(existing.title);
+    const description =
+      req.body.description !== undefined ? String(req.body.description) : String(existing.description);
+    const priority = req.body.priority !== undefined ? String(req.body.priority) : String(existing.priority);
+    const category = req.body.category !== undefined ? String(req.body.category) : String(existing.category);
+    const deadline = req.body.deadline !== undefined ? String(req.body.deadline) : String(existing.deadline);
+    const wasCompleted = Number(existing.completed) === 1;
+    const completed = req.body.completed !== undefined ? Boolean(req.body.completed) : wasCompleted;
+    const nowIso = new Date().toISOString();
+    const completedAt = completed ? (wasCompleted ? existing.completed_at : nowIso) : null;
+
+    runInTransaction(() => {
+      execPrepared(
+        `UPDATE Tasks
+         SET title = ?, description = ?, priority = ?, category = ?, deadline = ?, completed = ?, completed_at = ?
+         WHERE id = ?`,
+        [title, description, priority, category, deadline, completed ? 1 : 0, completedAt, id]
+      );
+
+      if (!wasCompleted && completed) {
+        const today = isoDateOffset(0);
+        const stat = queryOne<Record<string, unknown>>(
+          'SELECT * FROM DailyStatistics WHERE date = ?',
+          [today]
+        );
+        const mins = Number(stat?.focus_minutes ?? 0);
+        const tasksCount = Number(stat?.completed_tasks ?? 0) + 1;
+        const pomos = Number(stat?.pomodoro_count ?? 0);
+        const interrupted = Number(stat?.interrupted_sessions ?? 0);
+        const score = computeProductivityScore(mins, tasksCount, pomos, interrupted);
+        execPrepared(
+          `INSERT INTO DailyStatistics (date, focus_minutes, completed_tasks, pomodoro_count, interrupted_sessions, productivity_score)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(date) DO UPDATE SET completed_tasks = excluded.completed_tasks, productivity_score = excluded.productivity_score`,
+          [today, mins, tasksCount, pomos, interrupted, score]
+        );
+      }
+
+      evaluateAchievements();
+    });
+
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.delete('/api/tasks/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    runInTransaction(() => {
+      execPrepared('DELETE FROM Tasks WHERE id = ?', [id]);
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/sessions', (req: Request, res: Response) => {
+    const {
+      taskId = null,
+      sessionType = 'focus',
+      plannedMinutes = 25,
+      actualMinutes = 25,
+      status = 'completed',
+      startedAt,
+      endedAt,
+      notes = '',
+    } = req.body;
+
+    const endIso = endedAt || new Date().toISOString();
+    const startIso =
+      startedAt || new Date(Date.now() - Number(actualMinutes) * 60 * 1000).toISOString();
+    const today = isoDateOffset(0);
+    const mins = Math.max(1, Math.round(Number(actualMinutes)));
+    const isFocus = sessionType === 'focus' || sessionType === 'deep_focus';
+
+    runInTransaction(() => {
+      execPrepared(
+        `INSERT INTO Sessions (user_id, task_id, session_type, planned_minutes, actual_minutes, status, started_at, ended_at, notes)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [taskId ? Number(taskId) : null, sessionType, Number(plannedMinutes), mins, status, startIso, endIso, String(notes)]
+      );
+
+      if (taskId && status === 'completed' && isFocus) {
+        execPrepared('UPDATE Tasks SET linked_sessions = linked_sessions + 1 WHERE id = ?', [
+          Number(taskId),
+        ]);
+      }
+
+      if (isFocus) {
+        const stat = queryOne<Record<string, unknown>>(
+          'SELECT * FROM DailyStatistics WHERE date = ?',
+          [today]
+        );
+        const nextMins = Number(stat?.focus_minutes ?? 0) + (status === 'completed' ? mins : 0);
+        const tasksCount = Number(stat?.completed_tasks ?? 0);
+        const nextPomos = Number(stat?.pomodoro_count ?? 0) + (status === 'completed' ? 1 : 0);
+        const nextInterrupted =
+          Number(stat?.interrupted_sessions ?? 0) + (status === 'interrupted' ? 1 : 0);
+        const score = computeProductivityScore(nextMins, tasksCount, nextPomos, nextInterrupted);
+
+        execPrepared(
+          `INSERT INTO DailyStatistics (date, focus_minutes, completed_tasks, pomodoro_count, interrupted_sessions, productivity_score)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(date) DO UPDATE SET
+             focus_minutes = excluded.focus_minutes,
+             pomodoro_count = excluded.pomodoro_count,
+             interrupted_sessions = excluded.interrupted_sessions,
+             productivity_score = excluded.productivity_score`,
+          [today, nextMins, tasksCount, nextPomos, nextInterrupted, score]
+        );
+
+        if (status === 'completed') {
+          const addedHours = Number((mins / 60).toFixed(2));
+          const activeGoals = queryAll<{ id: number; target_hours: number; logged_hours: number }>(
+            'SELECT id, target_hours, logged_hours FROM Goals WHERE completed = 0'
+          );
+          for (const g of activeGoals) {
+            const updatedHours = Number((g.logged_hours + addedHours).toFixed(2));
+            const done = updatedHours >= g.target_hours ? 1 : 0;
+            execPrepared('UPDATE Goals SET logged_hours = ?, completed = ? WHERE id = ?', [
+              updatedHours,
+              done,
+              g.id,
+            ]);
+          }
+        }
+      }
+
+      evaluateAchievements();
+    });
+
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/habits', (req: Request, res: Response) => {
+    const { title, category = 'Academic', targetDaysPerWeek = 5 } = req.body;
+    if (!title || String(title).trim().length === 0) {
+      res.status(400).json({ error: 'Habit title is required.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    runInTransaction(() => {
+      execPrepared(
+        `INSERT INTO Habits (user_id, title, category, target_days_per_week, streak, completed_dates_json, created_at)
+         VALUES (1, ?, ?, ?, 0, '[]', ?)`,
+        [String(title).trim(), String(category).trim(), Number(targetDaysPerWeek), nowIso]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.put('/api/habits/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = queryOne<Record<string, unknown>>('SELECT * FROM Habits WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Habit not found.' });
+      return;
+    }
+    const title = req.body.title !== undefined ? String(req.body.title).trim() : String(existing.title);
+    const category = req.body.category !== undefined ? String(req.body.category) : String(existing.category);
+    const targetDays =
+      req.body.targetDaysPerWeek !== undefined
+        ? Number(req.body.targetDaysPerWeek)
+        : Number(existing.target_days_per_week);
+
+    runInTransaction(() => {
+      execPrepared(
+        'UPDATE Habits SET title = ?, category = ?, target_days_per_week = ? WHERE id = ?',
+        [title, category, targetDays, id]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/habits/:id/toggle', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const dateStr = String(req.body.date || isoDateOffset(0));
+    const existing = queryOne<Record<string, unknown>>('SELECT * FROM Habits WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Habit not found.' });
+      return;
+    }
+
+    const dates: string[] = JSON.parse(String(existing.completed_dates_json || '[]'));
+    const nextDates = dates.includes(dateStr)
+      ? dates.filter((d) => d !== dateStr)
+      : [...dates, dateStr].sort();
+
+    const dateSet = new Set(nextDates);
+    let streak = 0;
+    let cursor = dateSet.has(isoDateOffset(0)) ? 0 : dateSet.has(isoDateOffset(-1)) ? -1 : null;
+    if (cursor !== null) {
+      while (dateSet.has(isoDateOffset(cursor))) {
+        streak += 1;
+        cursor -= 1;
+      }
+    }
+
+    runInTransaction(() => {
+      execPrepared(
+        'UPDATE Habits SET completed_dates_json = ?, streak = ? WHERE id = ?',
+        [JSON.stringify(nextDates), streak, id]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.delete('/api/habits/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    runInTransaction(() => {
+      execPrepared('DELETE FROM Habits WHERE id = ?', [id]);
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/goals', (req: Request, res: Response) => {
+    const { title, period = 'Weekly', targetHours = 10, deadline } = req.body;
+    if (!title || String(title).trim().length === 0) {
+      res.status(400).json({ error: 'Goal title is required.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const due = deadline || isoDateOffset(7);
+    runInTransaction(() => {
+      execPrepared(
+        `INSERT INTO Goals (user_id, title, period, target_hours, logged_hours, deadline, completed, created_at)
+         VALUES (1, ?, ?, ?, 0, ?, 0, ?)`,
+        [String(title).trim(), period, Number(targetHours), due, nowIso]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.put('/api/goals/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = queryOne<Record<string, unknown>>('SELECT * FROM Goals WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Goal not found.' });
+      return;
+    }
+    const loggedHours =
+      req.body.loggedHours !== undefined
+        ? Math.max(0, Number(req.body.loggedHours))
+        : Number(existing.logged_hours);
+    const targetHours =
+      req.body.targetHours !== undefined
+        ? Math.max(0.5, Number(req.body.targetHours))
+        : Number(existing.target_hours);
+    const completed = loggedHours >= targetHours ? 1 : 0;
+
+    runInTransaction(() => {
+      execPrepared(
+        'UPDATE Goals SET logged_hours = ?, target_hours = ?, completed = ? WHERE id = ?',
+        [loggedHours, targetHours, completed, id]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.delete('/api/goals/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    runInTransaction(() => {
+      execPrepared('DELETE FROM Goals WHERE id = ?', [id]);
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/notes', (req: Request, res: Response) => {
+    const { title, content = '', entryType = 'note', mood = 'Focused', tags = '' } = req.body;
+    if (!title || String(title).trim().length === 0) {
+      res.status(400).json({ error: 'Note title is required.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    runInTransaction(() => {
+      execPrepared(
+        `INSERT INTO Notes (user_id, title, content, entry_type, mood, tags, updated_at, created_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          String(title).trim(),
+          String(content),
+          entryType === 'journal' ? 'journal' : 'note',
+          String(mood),
+          String(tags),
+          nowIso,
+          nowIso,
+        ]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.put('/api/notes/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = queryOne<Record<string, unknown>>('SELECT * FROM Notes WHERE id = ?', [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Note not found.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const title = req.body.title !== undefined ? String(req.body.title).trim() : String(existing.title);
+    const content = req.body.content !== undefined ? String(req.body.content) : String(existing.content);
+    const mood = req.body.mood !== undefined ? String(req.body.mood) : String(existing.mood);
+    const tags = req.body.tags !== undefined ? String(req.body.tags) : String(existing.tags);
+
+    runInTransaction(() => {
+      execPrepared(
+        'UPDATE Notes SET title = ?, content = ?, mood = ?, tags = ?, updated_at = ? WHERE id = ?',
+        [title, content, mood, tags, nowIso, id]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.delete('/api/notes/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    runInTransaction(() => {
+      execPrepared('DELETE FROM Notes WHERE id = ?', [id]);
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/blocker/sites', (req: Request, res: Response) => {
+    const {
+      domain,
+      category = 'Custom',
+      profiles = ['Study Mode', 'Exam Mode', 'Custom Mode'],
+    } = req.body;
+    const cleaned = String(domain || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/^www\./, '')
+      .split('/')[0];
+
+    if (!cleaned || !cleaned.includes('.')) {
+      res.status(400).json({ error: 'Please provide a valid domain such as example.com.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    runInTransaction(() => {
+      execPrepared(
+        `INSERT INTO BlockedWebsites (domain, category, profiles_json, enabled, created_at)
+         VALUES (?, ?, ?, 1, ?)
+         ON CONFLICT(domain) DO UPDATE SET enabled = 1, profiles_json = excluded.profiles_json`,
+        [cleaned, String(category), JSON.stringify(profiles), nowIso]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.put('/api/blocker/sites/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = queryOne<Record<string, unknown>>(
+      'SELECT * FROM BlockedWebsites WHERE id = ?',
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Blocked domain not found.' });
+      return;
+    }
+    const enabled =
+      req.body.enabled !== undefined ? (req.body.enabled ? 1 : 0) : Number(existing.enabled);
+    const profiles =
+      req.body.profiles !== undefined
+        ? JSON.stringify(req.body.profiles)
+        : String(existing.profiles_json);
+
+    runInTransaction(() => {
+      execPrepared('UPDATE BlockedWebsites SET enabled = ?, profiles_json = ? WHERE id = ?', [
+        enabled,
+        profiles,
+        id,
+      ]);
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.delete('/api/blocker/sites/:id', (req: Request, res: Response) => {
+    const id = Number(req.params.id);
+    runInTransaction(() => {
+      execPrepared('DELETE FROM BlockedWebsites WHERE id = ?', [id]);
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/blocker/restore', (_req: Request, res: Response) => {
+    const nowIso = new Date().toISOString();
+    runInTransaction(() => {
+      execPrepared('UPDATE BlockedWebsites SET enabled = 0');
+      execPrepared(
+        `INSERT INTO Settings (key, value, updated_at) VALUES ('blockerActive', 'false', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'false', updated_at = excluded.updated_at`,
+        [nowIso]
+      );
+    });
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.put('/api/settings', (req: Request, res: Response) => {
+    const updates = req.body as Record<string, unknown>;
+    const allowedKeys = new Set([
+      'theme',
+      'focusMinutes',
+      'shortBreakMinutes',
+      'longBreakMinutes',
+      'sessionsBeforeLongBreak',
+      'autoTransition',
+      'notificationsEnabled',
+      'breakReminders',
+      'deadlineReminders',
+      'autoPauseMusic',
+      'defaultVolume',
+      'activeBlockerProfile',
+      'blockerActive',
+      'language',
+    ]);
+    const nowIso = new Date().toISOString();
+
+    runInTransaction(() => {
+      for (const [key, val] of Object.entries(updates)) {
+        if (!allowedKeys.has(key)) continue;
+        execPrepared(
+          `INSERT INTO Settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          [key, String(val), nowIso]
+        );
+      }
+    });
+
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.get('/api/backup/export', (_req: Request, res: Response) => {
+    res.json({
+      exportedAt: new Date().toISOString(),
+      database: 'focusflow.db',
+      snapshot: getWorkspaceSnapshot(),
+    });
+  });
+
+  app.post('/api/backup/import', (req: Request, res: Response) => {
+    const incoming = req.body?.snapshot;
+    if (!incoming || !Array.isArray(incoming.tasks)) {
+      res.status(400).json({ error: 'Invalid Focus Flow backup file format.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    runInTransaction(() => {
+      db.run('DELETE FROM Tasks;');
+      for (const t of incoming.tasks) {
+        execPrepared(
+          `INSERT INTO Tasks (user_id, title, description, priority, category, deadline, completed, completed_at, linked_sessions, created_at)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            String(t.title),
+            String(t.description || ''),
+            String(t.priority || 'Medium'),
+            String(t.category || 'General'),
+            String(t.deadline || isoDateOffset(1)),
+            t.completed ? 1 : 0,
+            t.completedAt || null,
+            Number(t.linkedSessions || 0),
+            String(t.createdAt || nowIso),
+          ]
+        );
+      }
+
+      if (Array.isArray(incoming.notes)) {
+        db.run('DELETE FROM Notes;');
+        for (const n of incoming.notes) {
+          execPrepared(
+            `INSERT INTO Notes (user_id, title, content, entry_type, mood, tags, updated_at, created_at)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              String(n.title),
+              String(n.content || ''),
+              n.entryType === 'journal' ? 'journal' : 'note',
+              String(n.mood || 'Focused'),
+              String(n.tags || ''),
+              String(n.updatedAt || nowIso),
+              String(n.createdAt || nowIso),
+            ]
+          );
+        }
+      }
+
+      evaluateAchievements();
+    });
+
+    res.json(getWorkspaceSnapshot());
+  });
+
+  app.post('/api/assistant/ask', async (req: Request, res: Response) => {
+    const { prompt = '', mode = 'ask', language = 'en' } = req.body as {
+      prompt?: string;
+      mode?: string;
+      language?: 'en' | 'bn';
+    };
+
+    const trimmedPrompt = String(prompt).trim();
+    if (!trimmedPrompt) {
+      res.status(400).json({ error: 'Please enter a study question or topic.' });
+      return;
+    }
+
+    const snapshot = getWorkspaceSnapshot();
+    const pendingTasksSummary = snapshot.tasks
+      .filter((t) => !t.completed)
+      .slice(0, 6)
+      .map((t) => `- [${t.priority}] ${t.title} (${t.category}, due ${t.deadline})`)
+      .join('\n');
+
+    const recentFocusMinutes = snapshot.dailyStatistics
+      .slice(-7)
+      .reduce((acc, d) => acc + d.focusMinutes, 0);
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      res.json({
+        reply: buildOfflineStudyFallback(mode, language === 'bn' ? 'bn' : 'en', trimmedPrompt, snapshot),
+        offlineFallback: true,
+      });
+      return;
+    }
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const langInstruction =
+        language === 'bn'
+          ? 'Respond clearly and naturally in Bengali (বাংলা), keeping technical computer science or mathematical terms in English alongside Bengali explanations when helpful.'
+          : 'Respond clearly and concisely in structured English.';
+
+      const systemInstruction = [
+        'You are the Focus Flow Academic Study Coach and Digital Wellness Advisor for university students.',
+        langInstruction,
+        `Current Coaching Action Mode: ${mode}.`,
+        'Ground your guidance in practical study science (Pomodoro pacing, active recall, spaced repetition, cognitive load management, and healthy breaks).',
+        'Keep responses structured with numbered steps or concise bullet points under 320 words.',
+        'Student Live Context:',
+        `Weekly Focus Time: ${recentFocusMinutes} minutes across the last 7 days.`,
+        `Pending Tasks:\n${pendingTasksSummary || 'No pending tasks.'}`,
+      ].join('\n');
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.8-flash',
+        contents: trimmedPrompt,
+        config: {
+          systemInstruction,
+        },
+      });
+
+      const textOutput = response.text;
+      if (!textOutput) {
+        res.json({
+          reply: buildOfflineStudyFallback(mode, language === 'bn' ? 'bn' : 'en', trimmedPrompt, snapshot),
+          offlineFallback: true,
+        });
+        return;
+      }
+
+      res.json({
+        reply: textOutput,
+        offlineFallback: false,
+      });
+    } catch (error) {
+      const errMessage = error instanceof Error ? error.message : 'Service temporarily unavailable';
+      res.json({
+        reply: buildOfflineStudyFallback(mode, language === 'bn' ? 'bn' : 'en', trimmedPrompt, snapshot),
+        offlineFallback: true,
+        notice: errMessage,
+      });
+    }
+  });
+
+  // Direct Download Endpoint for Project ZIP
+  app.get('/download-project-zip', (_req: Request, res: Response) => {
+    const zipPath = path.resolve(process.cwd(), 'public', 'FOCUS-FLOW-Complete-Project.zip');
+    if (fs.existsSync(zipPath)) {
+      res.download(zipPath, 'FOCUS-FLOW-Complete-Project.zip');
+    } else {
+      res.status(404).send('ZIP file not found. Please regenerate.');
+    }
+  });
+
+  app.get('/FOCUS-FLOW-Complete-Project.zip', (_req: Request, res: Response) => {
+    const zipPath = path.resolve(process.cwd(), 'public', 'FOCUS-FLOW-Complete-Project.zip');
+    if (fs.existsSync(zipPath)) {
+      res.download(zipPath, 'FOCUS-FLOW-Complete-Project.zip');
+    } else {
+      res.status(404).send('ZIP file not found.');
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Focus Flow server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Focus Flow server:', err);
+  process.exit(1);
+});

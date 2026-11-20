@@ -1,0 +1,181 @@
+import type {
+  AppSettings,
+  PriorityLevel,
+  SessionKind,
+  SessionStatus,
+  WorkspaceSnapshot,
+} from '../types/models';
+
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  if (!res.ok) {
+    const payload = await res.json().catch(() => ({ error: 'Request failed' }));
+    throw new Error(payload.error || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  bootstrap: () => requestJson<WorkspaceSnapshot>('/api/bootstrap'),
+
+  createTask: (data: {
+    title: string;
+    description: string;
+    priority: PriorityLevel;
+    category: string;
+    deadline: string;
+  }) =>
+    requestJson<WorkspaceSnapshot>('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateTask: (
+    id: number,
+    data: Partial<{
+      title: string;
+      description: string;
+      priority: PriorityLevel;
+      category: string;
+      deadline: string;
+      completed: boolean;
+    }>
+  ) =>
+    requestJson<WorkspaceSnapshot>(`/api/tasks/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  deleteTask: (id: number) =>
+    requestJson<WorkspaceSnapshot>(`/api/tasks/${id}`, { method: 'DELETE' }),
+
+  logSession: (data: {
+    taskId?: number | null;
+    sessionType: SessionKind;
+    plannedMinutes: number;
+    actualMinutes: number;
+    status: SessionStatus;
+    startedAt?: string;
+    endedAt?: string;
+    notes?: string;
+  }) =>
+    requestJson<WorkspaceSnapshot>('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  createHabit: (data: { title: string; category: string; targetDaysPerWeek: number }) =>
+    requestJson<WorkspaceSnapshot>('/api/habits', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateHabit: (
+    id: number,
+    data: Partial<{ title: string; category: string; targetDaysPerWeek: number }>
+  ) =>
+    requestJson<WorkspaceSnapshot>(`/api/habits/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  toggleHabitDate: (id: number, date: string) =>
+    requestJson<WorkspaceSnapshot>(`/api/habits/${id}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ date }),
+    }),
+
+  deleteHabit: (id: number) =>
+    requestJson<WorkspaceSnapshot>(`/api/habits/${id}`, { method: 'DELETE' }),
+
+  createGoal: (data: {
+    title: string;
+    period: 'Daily' | 'Weekly' | 'Monthly';
+    targetHours: number;
+    deadline: string;
+  }) =>
+    requestJson<WorkspaceSnapshot>('/api/goals', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateGoal: (id: number, data: Partial<{ loggedHours: number; targetHours: number }>) =>
+    requestJson<WorkspaceSnapshot>(`/api/goals/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  deleteGoal: (id: number) =>
+    requestJson<WorkspaceSnapshot>(`/api/goals/${id}`, { method: 'DELETE' }),
+
+  createNote: (data: {
+    title: string;
+    content: string;
+    entryType: 'note' | 'journal';
+    mood: string;
+    tags: string;
+  }) =>
+    requestJson<WorkspaceSnapshot>('/api/notes', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateNote: (
+    id: number,
+    data: Partial<{ title: string; content: string; mood: string; tags: string }>
+  ) =>
+    requestJson<WorkspaceSnapshot>(`/api/notes/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  deleteNote: (id: number) =>
+    requestJson<WorkspaceSnapshot>(`/api/notes/${id}`, { method: 'DELETE' }),
+
+  addBlockedSite: (data: { domain: string; category: string; profiles: string[] }) =>
+    requestJson<WorkspaceSnapshot>('/api/blocker/sites', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateBlockedSite: (id: number, data: Partial<{ enabled: boolean; profiles: string[] }>) =>
+    requestJson<WorkspaceSnapshot>(`/api/blocker/sites/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  deleteBlockedSite: (id: number) =>
+    requestJson<WorkspaceSnapshot>(`/api/blocker/sites/${id}`, { method: 'DELETE' }),
+
+  restoreAllWebsites: () =>
+    requestJson<WorkspaceSnapshot>('/api/blocker/restore', { method: 'POST' }),
+
+  updateSettings: (data: Partial<AppSettings>) =>
+    requestJson<WorkspaceSnapshot>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  exportBackup: () =>
+    requestJson<{ exportedAt: string; database: string; snapshot: WorkspaceSnapshot }>(
+      '/api/backup/export'
+    ),
+
+  importBackup: (snapshot: WorkspaceSnapshot) =>
+    requestJson<WorkspaceSnapshot>('/api/backup/import', {
+      method: 'POST',
+      body: JSON.stringify({ snapshot }),
+    }),
+
+  askAssistant: (data: { prompt: string; mode: string; language: 'en' | 'bn' }) =>
+    requestJson<{ reply: string; offlineFallback: boolean; notice?: string }>(
+      '/api/assistant/ask',
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+};

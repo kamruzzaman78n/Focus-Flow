@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color-scheme: light;
+    scroll-behavior: smooth;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    color: #fff;
+    background: rgb(99 102 241 / 0.75);
+  }
+}
+
+.focus-glow {
+  position: absolute;
+  width: min(60vw, 680px);
+  aspect-ratio: 1;
+  border-radius: 9999px;
+  filter: blur(100px);
+  opacity: 0.16;
+  animation: focus-drift 18s ease-in-out infinite alternate;
+}
+
+.focus-glow-one {
+  top: -30%;
+  left: -15%;
+  background: #4f46e5;
+}
+
+.focus-glow-two {
+  right: -15%;
+  bottom: -40%;
+  background: #0f766e;
+  animation-delay: -9s;
+}
+
+@keyframes focus-drift {
+  from {
+    transform: translate3d(-2%, -1%, 0) scale(0.94);
+  }
+  to {
+    transform: translate3d(3%, 2%, 0) scale(1.06);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

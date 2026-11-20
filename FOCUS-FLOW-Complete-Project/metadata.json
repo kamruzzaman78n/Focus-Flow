@@ -1,0 +1,6 @@
+{
+  "name": "Focus Flow",
+  "description": "Smart productivity and digital wellness desktop suite featuring timestamp-accurate Pomodoro focus sessions, task and habit tracking, study goals, analytics with PDF reports, ambient sound studio, website blocker profiles, bilingual Study Assistant, and a complete Java 21 / JavaFX 21 BSc project workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
