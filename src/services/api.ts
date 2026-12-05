@@ -13,6 +13,9 @@ export interface AuthenticatedUser {
   email: string;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
+const SESSION_TOKEN_KEY = 'focusflow_session_token';
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -24,16 +27,31 @@ export class ApiError extends Error {
 }
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
+  const headers = new Headers(options?.headers);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const sessionToken = localStorage.getItem(SESSION_TOKEN_KEY);
+  if (sessionToken) {
+    headers.set('Authorization', `Bearer ${sessionToken}`);
+  }
+  const res = await fetch(`${API_BASE_URL}${url}`, {
     ...options,
+    headers,
+    credentials: 'include',
   });
   if (!res.ok) {
     const payload = await res.json().catch(() => ({ error: 'Request failed' }));
     throw new ApiError(payload.error || `HTTP ${res.status}`, res.status);
   }
-  return res.json() as Promise<T>;
+  const payload = (await res.json()) as T & { sessionToken?: string };
+  if (payload.sessionToken) {
+    localStorage.setItem(SESSION_TOKEN_KEY, payload.sessionToken);
+  }
+  if (url === '/api/auth/logout') {
+    localStorage.removeItem(SESSION_TOKEN_KEY);
+  }
+  return payload;
 }
 
 export const api = {

@@ -93,6 +93,20 @@ The Node app stores authentication data in `focusflow-auth.db` and creates a sep
 
 ---
 
+## 🌐 Deploy the Website with Working Registration
+
+GitHub Pages hosts the frontend only. To use registration and save account data, deploy the API separately and connect it to a persistent PostgreSQL database:
+
+1. Create a free PostgreSQL project at [Neon](https://neon.tech/) and copy its connection string. Keep it private.
+2. In [Render](https://render.com/), create a **Blueprint** from this GitHub repository. The included `render.yaml` configures a free API service. Set its `DATABASE_URL` environment variable to the Neon connection string, then deploy.
+3. Wait for the Render service to become live and confirm its `/health` endpoint returns `{"ok":true}`.
+4. In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add `VITE_API_BASE_URL` with the Render service URL (for example, `https://focus-flow-api.onrender.com`, without a trailing slash).
+5. In **Actions → Deploy website to GitHub Pages**, run the workflow on `main`. Registration and login will use the hosted API; account/workspace database snapshots are stored in PostgreSQL.
+
+The free Render service may sleep when idle; its first request can take longer while it wakes. PostgreSQL data stays in Neon. Never commit or share the database connection string.
+
+---
+
 ## 🐍 Alternative: Python Flask Backend (Option 2)
 
 If you prefer running the Python backend:

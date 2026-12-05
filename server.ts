@@ -3,10 +3,11 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import fs from 'fs';
 import net from 'node:net';
 import path from 'path';
+import { Pool } from 'pg';
 import initSqlJs from 'sql.js';
 import type { Database } from 'sql.js';
 import { GoogleGenAI } from '@google/genai';
@@ -138,6 +139,7 @@ function validateWindowsApplications(value: unknown): WindowsApplicationTarget[]
 interface DatabaseContext {
   database: Database;
   filePath: string;
+  storageKey: string;
 }
 
 interface AccountProfile {
@@ -152,6 +154,7 @@ const databaseContext = new AsyncLocalStorage<DatabaseContext>();
 let defaultDatabaseContext: DatabaseContext | null = null;
 let sqlModule: Awaited<ReturnType<typeof initSqlJs>> | null = null;
 let authDatabase: Database | null = null;
+let postgresPool: Pool | null = null;
 const accountDatabaseContexts = new Map<number, DatabaseContext>();
 
 function currentDatabaseContext(): DatabaseContext {
@@ -166,21 +169,39 @@ function currentDatabase(): Database {
   return currentDatabaseContext().database;
 }
 
-function persistDatabase(): void {
+async function persistDatabase(): Promise<void> {
   const context = currentDatabaseContext();
-  const binaryArray = context.database.export();
-  fs.writeFileSync(context.filePath, Buffer.from(binaryArray));
+  const contents = Buffer.from(context.database.export());
+  if (postgresPool) {
+    await postgresPool.query(
+      `INSERT INTO focusflow_state (state_key, payload)
+       VALUES ($1, $2)
+       ON CONFLICT (state_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+      [context.storageKey, contents]
+    );
+    return;
+  }
+  fs.writeFileSync(context.filePath, contents);
 }
 
-function runInTransaction<T>(work: () => T): T {
-  currentDatabase().run('BEGIN TRANSACTION;');
+async function runInTransaction<T>(work: () => T): Promise<T> {
+  const context = currentDatabaseContext();
+  const originalDatabase = Buffer.from(context.database.export());
+  let committed = false;
+  context.database.run('BEGIN TRANSACTION;');
   try {
     const result = work();
-    currentDatabase().run('COMMIT;');
-    persistDatabase();
+    context.database.run('COMMIT;');
+    committed = true;
+    await persistDatabase();
     return result;
   } catch (err) {
-    currentDatabase().run('ROLLBACK;');
+    if (committed && sqlModule) {
+      context.database.close();
+      context.database = new sqlModule.Database(originalDatabase);
+    } else {
+      context.database.run('ROLLBACK;');
+    }
     throw err;
   }
 }
@@ -240,11 +261,44 @@ function executeAuth(sql: string, params: unknown[] = []): void {
   }
 }
 
-function persistAuthDatabase(): void {
+async function persistAuthDatabase(): Promise<void> {
   if (!authDatabase) {
     throw new Error('Authentication database is not initialized.');
   }
-  fs.writeFileSync(AUTH_DB_PATH, Buffer.from(authDatabase.export()));
+  const contents = Buffer.from(authDatabase.export());
+  if (postgresPool) {
+    await postgresPool.query(
+      `INSERT INTO focusflow_state (state_key, payload)
+       VALUES ('auth', $1)
+       ON CONFLICT (state_key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+      [contents]
+    );
+    return;
+  }
+  fs.writeFileSync(AUTH_DB_PATH, contents);
+}
+
+async function loadDatabaseBytes(storageKey: string, filePath: string): Promise<Buffer | null> {
+  if (postgresPool) {
+    const result = await postgresPool.query<{ payload: Buffer }>(
+      'SELECT payload FROM focusflow_state WHERE state_key = $1',
+      [storageKey]
+    );
+    return result.rows[0]?.payload ?? null;
+  }
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
+}
+
+type AsyncRouteHandler = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => Promise<unknown>;
+
+function asyncRoute(handler: AsyncRouteHandler): RequestHandler {
+  return (req, res, next) => {
+    void handler(req, res, next).catch(next);
+  };
 }
 
 function readCookie(req: Request, name: string): string | null {
@@ -258,18 +312,20 @@ function readCookie(req: Request, name: string): string | null {
 }
 
 function setSessionCookie(res: Response, token: string): void {
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  const cookiePolicy =
+    process.env.NODE_ENV === 'production' ? '; Secure; SameSite=None' : '; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure}`
+    `${SESSION_COOKIE}=${token}; HttpOnly${cookiePolicy}; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}`
   );
 }
 
 function clearSessionCookie(res: Response): void {
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  const cookiePolicy =
+    process.env.NODE_ENV === 'production' ? '; Secure; SameSite=None' : '; SameSite=Lax';
   res.setHeader(
     'Set-Cookie',
-    `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`
+    `${SESSION_COOKIE}=; HttpOnly${cookiePolicy}; Path=/; Max-Age=0`
   );
 }
 
@@ -292,19 +348,23 @@ async function derivePasswordHash(password: string, salt: string): Promise<Buffe
   });
 }
 
-async function createSession(accountId: number, res: Response): Promise<void> {
+async function createSession(accountId: number, res: Response): Promise<string> {
   const token = randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000).toISOString();
   executeAuth(
     'INSERT INTO AuthSessions (token_hash, account_id, expires_at) VALUES (?, ?, ?)',
     [hashSessionToken(token), accountId, expiresAt]
   );
-  persistAuthDatabase();
+  await persistAuthDatabase();
   setSessionCookie(res, token);
+  return token;
 }
 
 function getSessionAccount(req: Request): AccountProfile | null {
-  const token = readCookie(req, SESSION_COOKIE);
+  const authorization = req.headers.authorization;
+  const bearerToken =
+    authorization?.startsWith('Bearer ') === true ? authorization.slice('Bearer '.length) : null;
+  const token = bearerToken ?? readCookie(req, SESSION_COOKIE);
   if (!token || !authDatabase) return null;
   return queryAuthOne<AccountProfile>(
     `SELECT a.id, a.name, a.email, a.university, a.program
@@ -320,7 +380,7 @@ async function getAccountDatabase(account: AccountProfile): Promise<DatabaseCont
   if (cached) return cached;
 
   const filePath = path.resolve(process.cwd(), `focusflow-user-${account.id}.db`);
-  const context = await initializeDatabase(filePath, account);
+  const context = await initializeDatabase(filePath, account, `workspace:${account.id}`);
   accountDatabaseContexts.set(account.id, context);
   return context;
 }
@@ -421,18 +481,20 @@ function evaluateAchievements(): void {
 
 async function initializeDatabase(
   filePath = DB_PATH,
-  profile?: Omit<AccountProfile, 'id'>
+  profile?: Omit<AccountProfile, 'id'>,
+  storageKey = 'workspace:default'
 ): Promise<DatabaseContext> {
   sqlModule ??= await initSqlJs({
     locateFile: (file: string) => path.resolve(process.cwd(), 'node_modules/sql.js/dist', file),
   });
 
-  const database = fs.existsSync(filePath)
-    ? new sqlModule.Database(fs.readFileSync(filePath))
+  const savedBytes = await loadDatabaseBytes(storageKey, filePath);
+  const database = savedBytes
+    ? new sqlModule.Database(savedBytes)
     : new sqlModule.Database();
-  const context = { database, filePath };
+  const context = { database, filePath, storageKey };
 
-  databaseContext.run(context, () => {
+  await databaseContext.run(context, async () => {
     currentDatabase().run('PRAGMA foreign_keys = ON;');
 
     currentDatabase().run(`
@@ -554,7 +616,7 @@ async function initializeDatabase(
     );
     if (!existingUser && profile) {
       const nowIso = new Date().toISOString();
-      runInTransaction(() => {
+      await runInTransaction(() => {
         execPrepared(
           'INSERT INTO Users (name, email, university, program, created_at) VALUES (?, ?, ?, ?, ?)',
           [profile.name, profile.email, profile.university, profile.program, nowIso]
@@ -587,7 +649,7 @@ async function initializeDatabase(
         }
       });
     } else if (existingUser) {
-      runInTransaction(() => {
+      await runInTransaction(() => {
       if (existingUser.name === 'Anika Rahman') {
         execPrepared('UPDATE Users SET name = ? WHERE id = ?', [
           'MD.Kamruzzaman',
@@ -598,17 +660,17 @@ async function initializeDatabase(
       });
     }
 
-    persistDatabase();
+    await persistDatabase();
   });
 
   return context;
 }
 
-function seedInitialData(): void {
+async function seedInitialData(): Promise<void> {
   const nowIso = new Date().toISOString();
   const today = isoDateOffset(0);
 
-  runInTransaction(() => {
+  await runInTransaction(() => {
     execPrepared(
       'INSERT INTO Users (name, email, university, program, created_at) VALUES (?, ?, ?, ?, ?)',
       [
@@ -1174,12 +1236,25 @@ function buildOfflineStudyFallback(
 }
 
 async function startServer(): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (databaseUrl) {
+    postgresPool = new Pool({ connectionString: databaseUrl, max: 1 });
+    await postgresPool.query(`
+      CREATE TABLE IF NOT EXISTS focusflow_state (
+        state_key TEXT PRIMARY KEY,
+        payload BYTEA NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+  }
+
   defaultDatabaseContext = await initializeDatabase();
   sqlModule ??= await initSqlJs({
     locateFile: (file: string) => path.resolve(process.cwd(), 'node_modules/sql.js/dist', file),
   });
-  authDatabase = fs.existsSync(AUTH_DB_PATH)
-    ? new sqlModule.Database(fs.readFileSync(AUTH_DB_PATH))
+  const savedAuthDatabase = await loadDatabaseBytes('auth', AUTH_DB_PATH);
+  authDatabase = savedAuthDatabase
+    ? new sqlModule.Database(savedAuthDatabase)
     : new sqlModule.Database();
   authDatabase.run(`
     CREATE TABLE IF NOT EXISTS AuthAccounts (
@@ -1200,9 +1275,33 @@ async function startServer(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS AuthSessions_account_id_idx ON AuthSessions(account_id);
   `);
-  persistAuthDatabase();
+  await persistAuthDatabase();
 
   const app = express();
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+  const allowedOrigins = new Set(
+    (process.env.CORS_ORIGINS ?? 'http://localhost:5173,http://localhost:3000')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(origin && allowedOrigins.has(origin) ? 204 : 403);
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/auth/me', (req: Request, res: Response) => {
@@ -1262,12 +1361,15 @@ async function startServer(): Promise<void> {
         [email]
       );
       if (!account) throw new Error('Registered account could not be loaded.');
-      persistAuthDatabase();
+      await persistAuthDatabase();
 
       const context = await getAccountDatabase(account);
       accountDatabaseContexts.set(account.id, context);
-      await createSession(account.id, res);
-      res.status(201).json({ user: { name: account.name, email: account.email } });
+      const sessionToken = await createSession(account.id, res);
+      res.status(201).json({
+        user: { name: account.name, email: account.email },
+        sessionToken,
+      });
     } catch (error) {
       console.error('Account registration failed:', error);
       res.status(500).json({ error: 'Could not create your account. Please try again.' });
@@ -1300,23 +1402,31 @@ async function startServer(): Promise<void> {
 
       const context = await getAccountDatabase(account);
       accountDatabaseContexts.set(account.id, context);
-      await createSession(account.id, res);
-      res.json({ user: { name: account.name, email: account.email } });
+      const sessionToken = await createSession(account.id, res);
+      res.json({ user: { name: account.name, email: account.email }, sessionToken });
     } catch (error) {
       console.error('Account login failed:', error);
       res.status(500).json({ error: 'Could not log in. Please try again.' });
     }
   });
 
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
-    const token = readCookie(req, SESSION_COOKIE);
-    if (token) {
-      executeAuth('DELETE FROM AuthSessions WHERE token_hash = ?', [hashSessionToken(token)]);
-      persistAuthDatabase();
-    }
-    clearSessionCookie(res);
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/auth/logout',
+    asyncRoute(async (req, res) => {
+      const authorization = req.headers.authorization;
+      const bearerToken =
+        authorization?.startsWith('Bearer ') === true
+          ? authorization.slice('Bearer '.length)
+          : null;
+      const token = bearerToken ?? readCookie(req, SESSION_COOKIE);
+      if (token) {
+        executeAuth('DELETE FROM AuthSessions WHERE token_hash = ?', [hashSessionToken(token)]);
+        await persistAuthDatabase();
+      }
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    })
+  );
 
   app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
     const account = getSessionAccount(req);
@@ -1495,7 +1605,7 @@ async function startServer(): Promise<void> {
     res.json(getWorkspaceSnapshot());
   });
 
-  app.post('/api/tasks', (req: Request, res: Response) => {
+  app.post('/api/tasks', asyncRoute(async (req, res) => {
     const { title, description = '', priority = 'Medium', category = 'General', deadline } = req.body;
     if (!title || String(title).trim().length === 0) {
       res.status(400).json({ error: 'Task title is required.' });
@@ -1503,7 +1613,7 @@ async function startServer(): Promise<void> {
     }
     const nowIso = new Date().toISOString();
     const due = deadline || isoDateOffset(1);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `INSERT INTO Tasks (user_id, title, description, priority, category, deadline, completed, completed_at, linked_sessions, created_at)
          VALUES (1, ?, ?, ?, ?, ?, 0, NULL, 0, ?)`,
@@ -1511,9 +1621,9 @@ async function startServer(): Promise<void> {
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.put('/api/tasks/:id', (req: Request, res: Response) => {
+  app.put('/api/tasks/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     const existing = queryOne<Record<string, unknown>>('SELECT * FROM Tasks WHERE id = ?', [id]);
     if (!existing) {
@@ -1531,7 +1641,7 @@ async function startServer(): Promise<void> {
     const nowIso = new Date().toISOString();
     const completedAt = completed ? (wasCompleted ? existing.completed_at : nowIso) : null;
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `UPDATE Tasks
          SET title = ?, description = ?, priority = ?, category = ?, deadline = ?, completed = ?, completed_at = ?
@@ -1562,17 +1672,17 @@ async function startServer(): Promise<void> {
     });
 
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.delete('/api/tasks/:id', (req: Request, res: Response) => {
+  app.delete('/api/tasks/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('DELETE FROM Tasks WHERE id = ?', [id]);
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/sessions', (req: Request, res: Response) => {
+  app.post('/api/sessions', asyncRoute(async (req, res) => {
     const {
       taskId = null,
       sessionType = 'focus',
@@ -1591,7 +1701,7 @@ async function startServer(): Promise<void> {
     const mins = Math.max(1, Math.round(Number(actualMinutes)));
     const isFocus = sessionType === 'focus' || sessionType === 'deep_focus';
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `INSERT INTO Sessions (user_id, task_id, session_type, planned_minutes, actual_minutes, status, started_at, ended_at, notes)
          VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1648,16 +1758,16 @@ async function startServer(): Promise<void> {
     });
 
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/habits', (req: Request, res: Response) => {
+  app.post('/api/habits', asyncRoute(async (req, res) => {
     const { title, category = 'Academic', targetDaysPerWeek = 5 } = req.body;
     if (!title || String(title).trim().length === 0) {
       res.status(400).json({ error: 'Habit title is required.' });
       return;
     }
     const nowIso = new Date().toISOString();
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `INSERT INTO Habits (user_id, title, category, target_days_per_week, streak, completed_dates_json, created_at)
          VALUES (1, ?, ?, ?, 0, '[]', ?)`,
@@ -1665,9 +1775,9 @@ async function startServer(): Promise<void> {
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.put('/api/habits/:id', (req: Request, res: Response) => {
+  app.put('/api/habits/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     const existing = queryOne<Record<string, unknown>>('SELECT * FROM Habits WHERE id = ?', [id]);
     if (!existing) {
@@ -1681,16 +1791,16 @@ async function startServer(): Promise<void> {
         ? Number(req.body.targetDaysPerWeek)
         : Number(existing.target_days_per_week);
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         'UPDATE Habits SET title = ?, category = ?, target_days_per_week = ? WHERE id = ?',
         [title, category, targetDays, id]
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/habits/:id/toggle', (req: Request, res: Response) => {
+  app.post('/api/habits/:id/toggle', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     const dateStr = String(req.body.date || isoDateOffset(0));
     const existing = queryOne<Record<string, unknown>>('SELECT * FROM Habits WHERE id = ?', [id]);
@@ -1714,24 +1824,24 @@ async function startServer(): Promise<void> {
       }
     }
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         'UPDATE Habits SET completed_dates_json = ?, streak = ? WHERE id = ?',
         [JSON.stringify(nextDates), streak, id]
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.delete('/api/habits/:id', (req: Request, res: Response) => {
+  app.delete('/api/habits/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('DELETE FROM Habits WHERE id = ?', [id]);
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/goals', (req: Request, res: Response) => {
+  app.post('/api/goals', asyncRoute(async (req, res) => {
     const { title, period = 'Weekly', targetHours = 10, deadline } = req.body;
     if (!title || String(title).trim().length === 0) {
       res.status(400).json({ error: 'Goal title is required.' });
@@ -1739,7 +1849,7 @@ async function startServer(): Promise<void> {
     }
     const nowIso = new Date().toISOString();
     const due = deadline || isoDateOffset(7);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `INSERT INTO Goals (user_id, title, period, target_hours, logged_hours, deadline, completed, created_at)
          VALUES (1, ?, ?, ?, 0, ?, 0, ?)`,
@@ -1747,9 +1857,9 @@ async function startServer(): Promise<void> {
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.put('/api/goals/:id', (req: Request, res: Response) => {
+  app.put('/api/goals/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     const existing = queryOne<Record<string, unknown>>('SELECT * FROM Goals WHERE id = ?', [id]);
     if (!existing) {
@@ -1766,31 +1876,31 @@ async function startServer(): Promise<void> {
         : Number(existing.target_hours);
     const completed = loggedHours >= targetHours ? 1 : 0;
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         'UPDATE Goals SET logged_hours = ?, target_hours = ?, completed = ? WHERE id = ?',
         [loggedHours, targetHours, completed, id]
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.delete('/api/goals/:id', (req: Request, res: Response) => {
+  app.delete('/api/goals/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('DELETE FROM Goals WHERE id = ?', [id]);
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/notes', (req: Request, res: Response) => {
+  app.post('/api/notes', asyncRoute(async (req, res) => {
     const { title, content = '', entryType = 'note', mood = 'Focused', tags = '' } = req.body;
     if (!title || String(title).trim().length === 0) {
       res.status(400).json({ error: 'Note title is required.' });
       return;
     }
     const nowIso = new Date().toISOString();
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `INSERT INTO Notes (user_id, title, content, entry_type, mood, tags, updated_at, created_at)
          VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1806,9 +1916,9 @@ async function startServer(): Promise<void> {
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.put('/api/notes/:id', (req: Request, res: Response) => {
+  app.put('/api/notes/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     const existing = queryOne<Record<string, unknown>>('SELECT * FROM Notes WHERE id = ?', [id]);
     if (!existing) {
@@ -1821,24 +1931,24 @@ async function startServer(): Promise<void> {
     const mood = req.body.mood !== undefined ? String(req.body.mood) : String(existing.mood);
     const tags = req.body.tags !== undefined ? String(req.body.tags) : String(existing.tags);
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         'UPDATE Notes SET title = ?, content = ?, mood = ?, tags = ?, updated_at = ? WHERE id = ?',
         [title, content, mood, tags, nowIso, id]
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.delete('/api/notes/:id', (req: Request, res: Response) => {
+  app.delete('/api/notes/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('DELETE FROM Notes WHERE id = ?', [id]);
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/blocker/sites', (req: Request, res: Response) => {
+  app.post('/api/blocker/sites', asyncRoute(async (req, res) => {
     const {
       domain,
       category = 'Custom',
@@ -1861,7 +1971,7 @@ async function startServer(): Promise<void> {
     }
 
     const nowIso = new Date().toISOString();
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared(
         `INSERT INTO BlockedWebsites (domain, category, profiles_json, enabled, created_at)
          VALUES (?, ?, ?, 1, ?)
@@ -1869,10 +1979,11 @@ async function startServer(): Promise<void> {
         [cleaned, String(category), JSON.stringify(profiles), nowIso]
       );
     });
-    res.json(getWorkspaceSnapshot());
-  });
 
-  app.put('/api/blocker/sites/:id', (req: Request, res: Response) => {
+    res.json(getWorkspaceSnapshot());
+  }));
+
+  app.put('/api/blocker/sites/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
     const existing = queryOne<Record<string, unknown>>(
       'SELECT * FROM BlockedWebsites WHERE id = ?',
@@ -1889,7 +2000,7 @@ async function startServer(): Promise<void> {
         ? JSON.stringify(req.body.profiles)
         : String(existing.profiles_json);
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('UPDATE BlockedWebsites SET enabled = ?, profiles_json = ? WHERE id = ?', [
         enabled,
         profiles,
@@ -1897,19 +2008,19 @@ async function startServer(): Promise<void> {
       ]);
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.delete('/api/blocker/sites/:id', (req: Request, res: Response) => {
+  app.delete('/api/blocker/sites/:id', asyncRoute(async (req, res) => {
     const id = Number(req.params.id);
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('DELETE FROM BlockedWebsites WHERE id = ?', [id]);
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.post('/api/blocker/restore', (_req: Request, res: Response) => {
+  app.post('/api/blocker/restore', asyncRoute(async (_req, res) => {
     const nowIso = new Date().toISOString();
-    runInTransaction(() => {
+    await runInTransaction(() => {
       execPrepared('UPDATE BlockedWebsites SET enabled = 0');
       execPrepared(
         `INSERT INTO Settings (key, value, updated_at) VALUES ('blockerActive', 'false', ?)
@@ -1918,9 +2029,9 @@ async function startServer(): Promise<void> {
       );
     });
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
-  app.put('/api/settings', (req: Request, res: Response) => {
+  app.put('/api/settings', asyncRoute(async (req, res) => {
     const updates = { ...(req.body as Record<string, unknown>) };
     const allowedKeys = new Set([
       'theme',
@@ -1958,7 +2069,7 @@ async function startServer(): Promise<void> {
     }
     const nowIso = new Date().toISOString();
 
-    runInTransaction(() => {
+    await runInTransaction(() => {
       for (const [key, val] of Object.entries(updates)) {
         if (!allowedKeys.has(key)) continue;
         execPrepared(
@@ -1970,7 +2081,7 @@ async function startServer(): Promise<void> {
     });
 
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
   app.get('/api/backup/export', (_req: Request, res: Response) => {
     res.json({
@@ -1980,7 +2091,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/backup/import', (req: Request, res: Response) => {
+  app.post('/api/backup/import', asyncRoute(async (req, res) => {
     const incoming = req.body?.snapshot;
     if (!incoming || !Array.isArray(incoming.tasks)) {
       res.status(400).json({ error: 'Invalid Focus Flow backup file format.' });
@@ -1988,7 +2099,7 @@ async function startServer(): Promise<void> {
     }
 
     const nowIso = new Date().toISOString();
-    runInTransaction(() => {
+    await runInTransaction(() => {
       currentDatabase().run('DELETE FROM Tasks;');
       for (const t of incoming.tasks) {
         execPrepared(
@@ -2031,7 +2142,7 @@ async function startServer(): Promise<void> {
     });
 
     res.json(getWorkspaceSnapshot());
-  });
+  }));
 
   app.post('/api/assistant/ask', async (req: Request, res: Response) => {
     const { prompt = '', mode = 'ask', language = 'en' } = req.body as {
@@ -2123,6 +2234,15 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
+    console.error(`Request failed for ${req.method} ${req.path}:`, error);
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    res.status(500).json({ error: 'Request could not be completed. Please try again.' });
+  });
+
   // Direct Download Endpoint for Project ZIP
   app.get('/download-project-zip', (_req: Request, res: Response) => {
     const zipPath = path.resolve(process.cwd(), 'public', 'FOCUS-FLOW-Complete-Project.zip');
@@ -2157,7 +2277,7 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '127.0.0.1', () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`Focus Flow server listening on http://localhost:${PORT}`);
   });
 }
