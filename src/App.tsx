@@ -20,7 +20,8 @@ import {
   Timer,
   X,
 } from 'lucide-react';
-import { ApiError, api } from './services/api';
+import { ApiError, api, isDemoMode } from './services/api';
+import userAvatar from './assets/images/avatar_student_user_1794491250474.jpg';
 import { ambientAudio } from './services/audioEngine';
 import type { SoundTrackId } from './services/audioEngine';
 import type {
@@ -58,7 +59,7 @@ import {
 import type { LocalAudioTrack, LocalMusicPlaylist } from './services/localMusicLibrary';
 import type { RepeatMode } from './components/LocalMusicPlayer';
 
-const USER_AVATAR = '/src/assets/images/avatar_student_user_1794491250474.jpg';
+const USER_AVATAR = userAvatar;
 const TIMER_STORAGE_KEY = 'focusflow_timer_v1';
 
 const NAV_GROUPS: Array<{
@@ -1379,15 +1380,17 @@ export function App() {
               {snapshot.user.email}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-rose-600 dark:hover:bg-slate-800 dark:hover:text-rose-400"
-            aria-label="Log out"
-            title="Log out"
-          >
-            <LogOut className="h-4 w-4" />
-          </button>
+          {!isDemoMode && (
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-rose-600 dark:hover:bg-slate-800 dark:hover:text-rose-400"
+              aria-label="Log out"
+              title="Log out"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </aside>
 
