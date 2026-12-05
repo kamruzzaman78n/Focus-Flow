@@ -8,6 +8,7 @@ const projectRoot = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig(() => {
   return {
+    base: process.env.GITHUB_ACTIONS === 'true' ? '/Focus-Flow/' : '/',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
